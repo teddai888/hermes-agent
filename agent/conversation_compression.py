@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- #97488/#134239: snapshot_stale aborts must publish the transient signal (a stale view is not an incompressible session) so hosts defer, not exhaust; minimal lines at this chokepoint, splitting is out of scope
 """Context compression: feasibility probe, warning replay, compress, image fix.
 
 Thread-safety contract for extension points: with ``compression.context_timeout_seconds > 0`` (default) the
@@ -3962,6 +3963,13 @@ def compress_context(
     if not current or (in_place and held_history_predates_commit(
             lease.sid, messages, verbatim_tail, persistence=lease.store)):
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "snapshot_stale", attempt.seed)
+        # A commit landed after this attempt loaded its history (#134239): the held view is
+        # stale, NOT the session incompressible. Publish the transient signal so hosts defer
+        # and the overflow-recovery budget survives, instead of reading this no-op as
+        # exhaustion and auto-resetting a session a newer commit already shrank (#97488).
+        # The committed summary is the fresher state; the next trigger reloads it.
+        with contextlib.suppress(Exception):
+            agent._compression_blocked_transient = "snapshot_stale"
         lease.release()
         return messages, _existing_system_prompt(agent, system_message)
 

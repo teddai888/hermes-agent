@@ -307,6 +307,20 @@ def test_overflow_block_names_the_guard_that_blocked_not_the_bypassed_cooldown(
     assert bool(getattr(agent, "_compression_blocked_transient", None)) is transient
 
 
+def test_snapshot_stale_abort_publishes_transient_signal():
+    """#97488: a stale-snapshot abort means a newer commit landed — the held view is
+    outdated, NOT the session incompressible. It must publish the transient signal so
+    hosts defer (the overflow-recovery budget survives) instead of counting the no-op
+    toward exhaustion and auto-resetting a session a newer commit already shrank."""
+    agent = _Agent(_compressor())
+    returned, _ = compress_context(
+        agent, (messages := _messages()), "system prompt", approx_tokens=80_000,
+        trigger="post_tool", snapshot_is_current=lambda: False,
+    )
+    assert returned is messages  # stale view preserved; nothing committed over newer state
+    assert bool(getattr(agent, "_compression_blocked_transient", None)) is True
+
+
 def _abort_on_stale_snapshot(agent):
     compress_context(
         agent, _messages(), "system prompt", approx_tokens=80_000, trigger="post_tool",

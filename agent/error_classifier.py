@@ -1198,12 +1198,45 @@ def _by_status(c: _Ctx) -> Optional[Verdict]:
     return _STATUS_HANDLERS[status](c) if status in _STATUS_HANDLERS else default
 
 
-# Stage order: plugin hooks → the provider's own profile hook → provider-specific special cases →
-# HTTP status → MoA shapes → structured error code → message patterns → SSL → disconnect +
-# large session → transport types → unknown (retryable with backoff).
+def _relay_upstream_error(body: Any) -> dict:
+    """The upstream error a relay/proxy wrapper nested in ``upstream_body``, or ``{}``.
+
+    relay_router re-states an upstream rejection as its own 5xx and stashes the original body
+    (a JSON string) beside ``upstream_status``; unwrap it like ``_openrouter_wrapped_message``."""
+    nested = _error_payload(body).get("upstream_body")
+    upstream = (nested if isinstance(nested, dict) else _json_dict(nested)) or {}
+    return _error_obj(upstream) or upstream
+
+
+def _relay_wrapped_overflow(c: _Ctx) -> Optional[Verdict]:
+    """Route a relay-wrapped upstream *context-overflow* rejection to ``context_overflow``.
+
+    relay_router stamps the upstream 400 (``request exceeds the context window``) as HTTP 502
+    ``type=relay_router_error`` with the original body in ``upstream_body``; ``_by_status`` files
+    the 502 as ``server_error`` before any message scan, skipping the compression cure. Unwrap the
+    nested body and match the *existing* overflow signatures; memory-ceiling codes are checked
+    first and stay disjoint (bytes-based wording vs these token-based patterns)."""
+    nested = _relay_upstream_error(c.body)
+    if not nested:
+        return None
+    code = next((str(nested[k]).strip().lower() for k in ("code", "type")
+                 if isinstance(nested.get(k), str) and nested[k].strip()), "")
+    if code in _MEMORY_CEILING_ERROR_CODES:
+        return None
+    message = nested.get("message")
+    message = message.lower() if isinstance(message, str) else ""
+    if code in _CONTEXT_OVERFLOW_ERROR_CODES or any(
+        pattern in message for pattern in _CONTEXT_OVERFLOW_PATTERNS
+    ):
+        return _V_CONTEXT_OVERFLOW
+    return None
+
+
+# Stage order: plugin/profile/provider hooks → relay-wrapped upstream overflow → HTTP status →
+# MoA → error code → message patterns → transport (SSL/disconnect/large-session) → unknown.
 _STAGES: Sequence[Callable[[_Ctx], Optional[Verdict]]] = (
-    _plugin_verdict, _profile_verdict, _provider_special_cases, _by_status, _moa_special_cases,
-    _by_error_code, _by_message, _by_transport,
+    _plugin_verdict, _profile_verdict, _provider_special_cases, _relay_wrapped_overflow,
+    _by_status, _moa_special_cases, _by_error_code, _by_message, _by_transport,
 )
 
 
